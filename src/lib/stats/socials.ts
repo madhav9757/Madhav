@@ -54,42 +54,39 @@ function getGithubProfile() {
 }
 
 /**
- * x.com is JavaScript-gated, but the server still renders Open Graph tags, so the
- * real bio is readable. Follower counts are not exposed without an API key.
+ * x.com frequently omits Open Graph tags for unauthenticated requests, so read
+ * the bio when present and quietly fall back to `portfolio.bios.x` otherwise.
  */
-function getXProfile() {
-  return withFallback<SocialProfileData>("x-profile", async () => {
-    const res = await fetch(`https://x.com/${handles.x}`, {
-      next: { revalidate: REVALIDATE },
-      signal: requestTimeout(),
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; portfolio/1.0)" },
-    });
-    if (!res.ok) throw new Error(`x http ${res.status}`);
-    const html = await res.text();
-    const m = html.match(/property="og:description" content="([^"]+)"/);
-    if (!m) throw new Error("x bio not found");
-    const bio = m[1]
-      .replace(/&#x27;/g, "'")
-      .replace(/&amp;/g, "&")
-      .replace(/&quot;/g, '"');
-    return {
-      name: portfolio.name,
-      handle: `@${handles.x}`,
-      avatar: AVATAR,
-      bio,
-      location: LOCATION,
-      banner: true,
-      stats: FOLLOWERS.x ? [{ value: FOLLOWERS.x, label: "Followers" }] : [],
-    };
-  }, {
+async function getXProfile(): Promise<SocialProfileData> {
+  const fallback: SocialProfileData = {
     name: portfolio.name,
     handle: `@${handles.x}`,
     avatar: AVATAR,
     bio: portfolio.bios.x,
     location: LOCATION,
     banner: true,
-    stats: [],
-  });
+    stats: FOLLOWERS.x ? [{ value: FOLLOWERS.x, label: "Followers" }] : [],
+    stale: false,
+  };
+
+  try {
+    const res = await fetch(`https://x.com/${handles.x}`, {
+      next: { revalidate: REVALIDATE },
+      signal: requestTimeout(),
+      headers: { "User-Agent": "Mozilla/5.0 (compatible; portfolio/1.0)" },
+    });
+    if (!res.ok) return { ...fallback, stale: true };
+    const html = await res.text();
+    const m = html.match(/property="og:description" content="([^"]+)"/);
+    if (!m) return { ...fallback, stale: true };
+    const bio = m[1]
+      .replace(/&#x27;/g, "'")
+      .replace(/&amp;/g, "&")
+      .replace(/&quot;/g, '"');
+    return { ...fallback, bio };
+  } catch {
+    return { ...fallback, stale: true };
+  }
 }
 
 /**
