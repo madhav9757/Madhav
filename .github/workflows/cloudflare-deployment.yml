@@ -1,0 +1,221 @@
+name: Record Cloudflare Production Deployment
+
+on:
+  check_run:
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Commit SHA on the default branch to verify and record (defaults to current HEAD)"
+        required: false
+        type: string
+
+concurrency:
+  group: cloudflare-production-deployment
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  checks: read
+  deployments: write
+
+env:
+  CLOUDFLARE_APP_SLUG: cloudflare-workers-and-pages
+  CLOUDFLARE_CHECK_NAME: "Workers Builds: madhav"
+  PRODUCTION_ENVIRONMENT: Production
+  PRODUCTION_URL: https://madhav.madhavsemwal9.workers.dev
+
+jobs:
+  record-deployment:
+    name: Sync Production Deployment
+    runs-on: ubuntu-latest
+    # Fast-path filter for check_run events so unrelated checks exit without spinning up work.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.check_run.app.slug == 'cloudflare-workers-and-pages' &&
+        github.event.check_run.name == 'Workers Builds: madhav' &&
+        github.event.check_run.conclusion == 'success'
+      )
+    steps:
+      - name: Verify Cloudflare build and record GitHub deployment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const defaultBranch = context.payload.repository?.default_branch ?? "main";
+            const appSlug = process.env.CLOUDFLARE_APP_SLUG;
+            const checkName = process.env.CLOUDFLARE_CHECK_NAME;
+            const environment = process.env.PRODUCTION_ENVIRONMENT;
+            const productionUrl = process.env.PRODUCTION_URL;
+
+            let checkRun;
+            if (context.eventName === "check_run") {
+              checkRun = context.payload.check_run;
+            } else {
+              const targetSha = (context.payload.inputs?.sha || context.sha).trim();
+              const { data } = await github.rest.checks.listForRef({
+                owner,
+                repo,
+                ref: targetSha,
+                check_name: checkName,
+                filter: "latest",
+                per_page: 20,
+              });
+              checkRun = data.check_runs.find(
+                (r) => r.app?.slug === appSlug && r.name === checkName
+              );
+              if (!checkRun) {
+                core.setFailed(`No "${checkName}" check run found for ${targetSha}.`);
+                return;
+              }
+            }
+
+            if (
+              checkRun.app?.slug !== appSlug ||
+              checkRun.name !== checkName ||
+              checkRun.status !== "completed" ||
+              checkRun.conclusion !== "success"
+            ) {
+              core.notice(
+                `Skipping check run "${checkRun.name}" (app=${checkRun.app?.slug}, status=${checkRun.status}, conclusion=${checkRun.conclusion}).`
+              );
+              return;
+            }
+
+            const detailsUrl = checkRun.details_url || "";
+            if (!detailsUrl.includes("/production/builds/")) {
+              core.notice(`Skipping non-production Cloudflare build: ${detailsUrl}`);
+              return;
+            }
+
+            // check_run.check_suite.head_branch is often empty on the check_run payload,
+            // so fetch the full check suite to confirm this build ran on the default branch.
+            const suiteId = checkRun.check_suite?.id;
+            if (!suiteId) {
+              core.setFailed("Missing check_suite.id on Cloudflare check run.");
+              return;
+            }
+
+            const { data: suite } = await github.rest.checks.getSuite({
+              owner,
+              repo,
+              check_suite_id: suiteId,
+            });
+
+            if (suite.head_branch !== defaultBranch) {
+              core.notice(
+                `Skipping build on branch "${suite.head_branch}" (expected default branch "${defaultBranch}").`
+              );
+              return;
+            }
+
+            const hasPr =
+              (checkRun.pull_requests?.length ?? 0) > 0 ||
+              (suite.pull_requests?.length ?? 0) > 0;
+            if (hasPr) {
+              core.notice("Skipping check run associated with a pull request.");
+              return;
+            }
+
+            const headSha = checkRun.head_sha;
+            const summary = checkRun.output?.summary || "";
+            const buildId = summary.match(/Build ID:\s*\[([^\]]+)\]/i)?.[1] ?? "";
+            const versionId = summary.match(/Version ID:\s*([a-f0-9-]+)/i)?.[1] ?? "";
+            const shortVersion = versionId ? versionId.slice(0, 8) : "";
+
+            // Deduplicate: skip if this exact Cloudflare production build (or SHA) was already recorded.
+            const { data: existing } = await github.rest.repos.listDeployments({
+              owner,
+              repo,
+              sha: headSha,
+              environment,
+              per_page: 20,
+            });
+
+            const alreadyRecorded = existing.find((d) => {
+              const isActions = d.creator?.login === "github-actions[bot]";
+              const p = d.payload && typeof d.payload === "object" ? d.payload : {};
+              return (
+                isActions &&
+                p.source === "cloudflare-workers-builds" &&
+                (!buildId || p.build_id === buildId)
+              );
+            });
+
+            if (alreadyRecorded) {
+              core.notice(
+                `Deployment ${alreadyRecorded.id} already recorded for ${headSha.slice(0, 7)} (build ${buildId || "n/a"}). Skipping.`
+              );
+              await core.summary
+                .addHeading("Cloudflare Production Deployment (Skipped)")
+                .addTable([
+                  [{ data: "Field", header: true }, { data: "Value", header: true }],
+                  ["Commit", `\`${headSha.slice(0, 7)}\``],
+                  ["Environment", environment],
+                  ["Existing Deployment ID", String(alreadyRecorded.id)],
+                  ["Build ID", buildId ? `\`${buildId}\`` : "n/a"],
+                ])
+                .write();
+              return;
+            }
+
+            const description = shortVersion
+              ? `Cloudflare Workers (madhav) · v${shortVersion}`
+              : "Cloudflare Workers (madhav)";
+
+            const { data: deployment } = await github.rest.repos.createDeployment({
+              owner,
+              repo,
+              ref: headSha,
+              environment,
+              production_environment: true,
+              transient_environment: false,
+              auto_merge: false,
+              required_contexts: [],
+              description,
+              payload: {
+                source: "cloudflare-workers-builds",
+                worker: "madhav",
+                branch: suite.head_branch,
+                build_id: buildId || undefined,
+                version_id: versionId || undefined,
+                build_url: detailsUrl,
+                check_run_id: checkRun.id,
+              },
+            });
+
+            if (!("id" in deployment)) {
+              core.setFailed(`Unexpected deployment response: ${JSON.stringify(deployment)}`);
+              return;
+            }
+
+            await github.rest.repos.createDeploymentStatus({
+              owner,
+              repo,
+              deployment_id: deployment.id,
+              state: "success",
+              environment,
+              environment_url: productionUrl,
+              log_url: detailsUrl,
+              description,
+              auto_inactive: true,
+            });
+
+            core.info(
+              `Recorded ${environment} deployment ${deployment.id} for ${headSha.slice(0, 7)} -> ${productionUrl}`
+            );
+
+            await core.summary
+              .addHeading("Cloudflare Production Deployment Recorded")
+              .addTable([
+                [{ data: "Field", header: true }, { data: "Value", header: true }],
+                ["Commit", `\`${headSha.slice(0, 7)}\``],
+                ["Environment", environment],
+                ["URL", productionUrl],
+                ["Deployment ID", String(deployment.id)],
+                ["Build ID", buildId ? `\`${buildId}\`` : "n/a"],
+                ["Version ID", versionId ? `\`${versionId}\`` : "n/a"],
+                ["Build Log", detailsUrl ? `[Open in Cloudflare](${detailsUrl})` : "n/a"],
+              ])
+              .write();
