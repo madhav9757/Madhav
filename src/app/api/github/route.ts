@@ -32,8 +32,21 @@ const CONTRIBUTIONS_QUERY = `
 /** The graph moves at most once a day; an hour is plenty and keeps us far from the rate limit. */
 const REVALIDATE = 3600;
 
+async function getGithubToken(): Promise<string | undefined> {
+  if (process.env.GITHUB_TOKEN) return process.env.GITHUB_TOKEN;
+  try {
+    const cfSpecifier = "cloudflare:workers";
+    const cf = (await import(/* webpackIgnore: true */ /* @vite-ignore */ cfSpecifier)) as {
+      env?: { GITHUB_TOKEN?: string };
+    };
+    return cf.env?.GITHUB_TOKEN;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function POST() {
-  const token = process.env.GITHUB_TOKEN;
+  const token = await getGithubToken();
   if (!token) {
     return NextResponse.json({ error: "GitHub is not configured" }, { status: 503 });
   }
@@ -43,6 +56,7 @@ export async function POST() {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "User-Agent": "madhav-portfolio",
         Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({

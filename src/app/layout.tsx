@@ -56,6 +56,14 @@ export default function RootLayout({
       suppressHydrationWarning
       className={`${geistSans.variable} ${geistMono.variable} ${doto.variable} h-full antialiased`}
     >
+      <head>
+        {/* Guard for bundler keepNames helpers (e.g. esbuild __name) inside next-themes' serialized inline script */}
+        <script
+          dangerouslySetInnerHTML={{
+            __html: "globalThis.__name=globalThis.__name||function(t){return t};",
+          }}
+        />
+      </head>
       <body className="min-h-full flex flex-col dark:bg-black dark:text-zinc-50 transition-colors duration-300">
         <ThemeProvider
           attribute="class"
